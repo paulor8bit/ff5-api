@@ -176,3 +176,4 @@
 .bestiary-sprite{height:64px;display:grid;place-items:center;font-size:2em;color:#7f8cba}
 .combat-number{white-space:nowrap}
 .home-link{color:inherit;text-decoration:none}.home-link:hover{color:#fff}
+.actor-sprite.job-sprite{transform:none}.field-actor.knocked-out .actor-sprite.job-sprite{transform:rotate(-90deg)}

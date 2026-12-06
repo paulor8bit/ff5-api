@@ -162,6 +162,8 @@ GET /img/:caminho                Imagem bruta da pasta images/
 
 Registros individuais (`/api/jobs/:id`, `/api/monsters/:id`...) incluem `image_url` quando têm `image_id`.
 
+**Situação dos sprites:** 36 monstros têm GIF próprio e há 227 recortes da folha de inimigos (`img_enemy_*`), ainda sem ligação com os IDs de monstro. 324 entradas do `image_map.json` estão `null`, porque o arquivo baixado era uma página de erro 404. Também faltam as animações de Aventureiro, Mago Branco, Mago Negro, Mago Azul, Mago Vermelho, Mago do Tempo e Cavaleiro Místico em `images/jobs/`.
+
 ## Exemplos
 
 ```bash

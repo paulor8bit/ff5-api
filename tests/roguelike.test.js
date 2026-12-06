@@ -416,3 +416,11 @@ test('winning records stats, unlocks the next crystal level and harder levels sc
   assert.ok(g.exec('hard>easy'));
   g.exec("setupCrystalLevel=1;startParty=['hero-1'];startJobs={'hero-1':'job_001'};newRun(true);");assert.equal(g.exec('run.crystalLevel'),1);assert.equal(g.exec('run.stats.battles'),0);
 });
+test('job battle sprites exist as real GIFs for every party member, job and pose',async()=>{
+  const g=await game();
+  const paths=JSON.parse(g.exec("JSON.stringify(GameConfig.characters.flatMap(c=>Object.keys(jobSpriteFolders).flatMap(job=>['idle','attack','cast','hurt','victory'].map(pose=>jobSpritePath({...c,job},pose)))))"));
+  assert.ok(paths.length>=4*7*5);
+  for(const p of paths){const bytes=fs.readFileSync(path.join(__dirname,'..','images',p));assert.match(bytes.toString('ascii',0,6),/^GIF8[79]a$/,p);}
+  assert.equal(g.exec("jobSpritePath({sprite:'bartz',job:'job_005'},'idle')"),null);
+  assert.match(g.exec("actorSprite({sprite:'faris',name:'Faris',job:'job_002'},'attack')"),/jobs\/knight\/char4_attack_left\.gif/);
+});

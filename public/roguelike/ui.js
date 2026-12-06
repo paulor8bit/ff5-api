@@ -4,7 +4,20 @@ let menuOpen=false, mapPreview=false;
 // GIF headers verified locally; other files in images/monsters contain HTML.
 const validSpriteIds=new Set(['boss_132','boss_229','boss_306','boss_307','boss_315','monster_019','monster_025','monster_036','monster_037','monster_045','monster_055','monster_056','monster_057','monster_071','monster_073','monster_084','monster_092','monster_096','monster_097','monster_106','monster_119','monster_164','monster_180','monster_181','monster_207','monster_216','monster_220','monster_261','monster_280','monster_301','monster_313','monster_314','monster_322','monster_336','monster_337','monster_345']);
 const windowPanel=(classes,html)=>`<section class="ff-window ${classes}"><div class="ff-window-content">${html}</div></section>`;
+// Job battle animations in images/jobs/<folder>/charN_<pose>.gif (N follows the FFV party order).
+// Only folders whose GIFs were verified are listed; other jobs keep the Freelancer sprite.
+const jobSpriteFolders={job_002:'knight',job_003:'monk',job_004:'thief',job_010:'summoner',job_013:'ninja',job_018:'dragoon',job_020:'samurai'};
+const jobAttackPose={knight:'attack_left'};
+const spriteSlots={bartz:1,lenna:2,galuf:3,faris:4,krile:5};
+function jobSpritePath(member,pose='idle'){
+  const folder=jobSpriteFolders[member.job],slot=spriteSlots[member.sprite];
+  if(!folder||!slot)return null;
+  const file={idle:'idle',attack:jobAttackPose[folder]||'attack',cast:'cast',hurt:'defend',victory:'victory'}[pose]||'idle';
+  return `jobs/${folder}/char${slot}_${file}.gif`;
+}
 function actorSprite(member,pose='idle'){
+  const job=jobSpritePath(member,pose);
+  if(job)return `<img class="actor-sprite job-sprite pose-${pose}" src="/img/${job}" alt="${escapeHtml(member.name)}">`;
   return `<img class="actor-sprite pose-${pose}" src="/img/characters/${member.sprite}/freelancer/${pose==='idle'?'victory-still.png':pose+'.gif'}?v=facing-right-2" alt="${escapeHtml(member.name)}">`;
 }
 function enemySprite(monster){

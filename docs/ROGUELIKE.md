@@ -41,6 +41,7 @@ Jogo de navegador feito com os dados e sprites desta API. Com o servidor rodando
 - Arquivos em `public/roguelike/`. O jogo lê `/data/*.json` e `/img/*` do próprio servidor.
 - `threats.js` contém formações, fraquezas, habilidades inimigas, Níveis de Cristal, bestiário e recordes.
 - O save da run, o perfil (PJ, jobs, bestiário, recordes) e as configurações ficam no `localStorage`, em chaves separadas. Saves antigos são migrados automaticamente.
+- Os personagens usam a animação do job atual (Cavaleiro, Monge, Ladrão, Invocador, Ninja, Dragoon e Samurai) em `images/jobs/<job>/charN_<pose>.gif`. Magos Branco, Negro, Vermelho e do Tempo ainda usam o sprite de Aventureiro, porque os GIFs desses jobs no repositório são páginas de erro.
 - Apenas os GIFs de monstros com cabeçalho válido são usados. Muitos arquivos em `images/monsters/` são páginas HTML salvas por engano.
 - Os nomes exibidos dos personagens ficam em `public/roguelike/config.js`, separados dos IDs e das pastas de sprites.
 - Testes: `npm run test:roguelike`.
