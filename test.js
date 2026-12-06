@@ -38,7 +38,7 @@ const tests = [
   { name: 'Notable Monsters', path: '/api/monsters/notable' },
   { name: 'Image by ID (enemy tile 001)', path: '/api/images/id/img_enemy_001' },
   { name: 'Image by ID (enemy tile 227)', path: '/api/images/id/img_enemy_227' },
-  { name: 'Image by ID (monster sprite 004)', path: '/api/images/id/img_monster_004' },
+  { name: 'Image by ID (monster sprite 019)', path: '/api/images/id/img_monster_019' },
   { name: 'Raw data: monsters.json', path: '/data/monsters.json' },
   { name: 'Raw data: jobs.json', path: '/data/jobs.json' },
   { name: 'Raw data: image_map.json', path: '/data/image_map.json' },

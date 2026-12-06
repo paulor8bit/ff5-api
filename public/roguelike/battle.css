@@ -156,3 +156,23 @@
 .meta-wallet{color:#ffe09b;font-size:23px;margin:4px 0 12px}.shell-options h2{font-size:24px;font-weight:normal;color:#ffe09b;margin:12px 0 6px}.meta-list{max-height:220px;overflow:auto}.meta-list .menu-option{display:flex;justify-content:space-between;gap:14px}.meta-list small{display:block;color:#b6cfed;font-size:18px}.meta-list b{font-weight:normal;font-size:22px}.setup-member{padding:8px 0;border-bottom:1px solid #ffffff22}.setup-member .selected{background:#ffffff12}.setup-member label{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:24px;padding:6px 20px}.setup-member select{font:inherit;color:white;background:#111e68;padding:4px 8px;border:1px solid #adc0e5}.map-node.recruit{color:#27744e}.glossary-screen{height:100%;display:flex;flex-direction:column;padding:16px;gap:10px;box-sizing:border-box;background:linear-gradient(#122c73,#081641);color:white}.glossary-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.glossary-heading h1{font-size:30px;font-weight:normal;margin:0}.glossary-heading .menu-option{font-size:24px}.glossary-tabs{display:flex;flex-wrap:wrap;gap:4px}.glossary-tabs .menu-option{font-size:21px;padding:5px 18px}.glossary-tabs .selected,.glossary-list .selected{background:#ffffff1b;color:#ffe09b}.glossary-search{display:flex;gap:12px;align-items:center;font-size:23px}.glossary-search input{font:inherit;color:white;background:#111e68;border:1px solid #adc0e5;padding:5px 8px;flex:1;min-width:0}.glossary-note{color:#b6cfed;font-size:18px;margin:0}.glossary-columns{display:grid;grid-template-columns:35% 1fr;gap:10px;flex:1;min-height:0}.glossary-list,.glossary-detail{min-height:0;overflow:auto}.glossary-list .menu-option{font-size:23px;width:100%;padding:8px 20px}.glossary-detail h2{font-size:28px;font-weight:normal;margin:4px 0 14px;color:#ffe09b}.glossary-details{margin:0;font-size:21px;line-height:1.3}.glossary-details dt{color:#98bded;margin-top:12px}.glossary-details dd{margin:3px 0 8px;overflow-wrap:anywhere}@media(max-width:650px){.glossary-screen{padding:8px;gap:5px}.glossary-heading h1{font-size:24px}.glossary-tabs .menu-option{font-size:18px;padding:3px 12px}.glossary-list .menu-option{font-size:19px;padding:6px 10px}.glossary-details{font-size:18px}.setup-member label{font-size:20px;padding:5px}}
 .glossary-tabs .menu-option,.glossary-heading .menu-option{width:auto;flex-shrink:0}.glossary-heading h1{flex:1}.glossary-screen{overflow:hidden}
 .training-character{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:24px;padding:8px 20px}.training-character select{font:inherit;color:white;background:#111e68;border:1px solid #adc0e5;padding:5px 10px}
+
+/* ---------- Threats, bestiary and records ---------- */
+.console{width:min(1120px,100vw,calc((100dvh - 92px)*4/3))}
+.enemy-name .enemy-weak{color:#ffd27a;font-size:.68em}
+.enemy-name .enemy-weak.unknown{color:#7f8cba}
+.elite-mark{position:absolute;top:4%;left:8%;color:#ffd84a;font-size:1.4em;text-shadow:2px 2px #000;animation:elite-pulse 1.4s ease-in-out infinite}
+@keyframes elite-pulse{50%{opacity:.45}}
+[data-motion="off"] .elite-mark{animation:none}
+.run-stats{display:grid;grid-template-columns:1fr auto;gap:2px 18px;margin:8px 0;font-size:.82em}
+.run-stats dt{color:#aab9eb}.run-stats dd{margin:0;text-align:right;color:#fff}
+.level-unlocked{color:#ffe09b;margin:6px 0}
+.setup-level{display:flex;gap:12px;align-items:center;justify-content:space-between;margin:10px 0 2px}
+.bestiary-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;max-height:52vh;overflow:auto;margin-bottom:10px;padding-right:4px}
+.bestiary-card{display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px;border:2px solid #ffffff2a;border-radius:6px;background:#00000026;text-align:center}
+.bestiary-card img{height:64px;max-width:100%;object-fit:contain;image-rendering:pixelated}
+.bestiary-card b{font-size:.85em}.bestiary-card small{font-size:.68em;color:#aab9eb}
+.bestiary-card.unknown{opacity:.5}
+.bestiary-sprite{height:64px;display:grid;place-items:center;font-size:2em;color:#7f8cba}
+.combat-number{white-space:nowrap}
+.home-link{color:inherit;text-decoration:none}.home-link:hover{color:#fff}

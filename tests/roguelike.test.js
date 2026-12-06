@@ -7,7 +7,7 @@ async function game(start=true,initialStorage=[]){
   const nodes=new Map();const node=selector=>{if(!nodes.has(selector))nodes.set(selector,{innerHTML:'',style:{},querySelector:()=>null,querySelectorAll:()=>[]});return nodes.get(selector);};
   const storage=new Map(initialStorage);const context=vm.createContext({console,performance:{now:()=>0},document:{hidden:false,querySelector:node},localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)},requestAnimationFrame:()=>{},confirm:()=>true,fetch:async url=>({ok:true,json:async()=>JSON.parse(fs.readFileSync(path.join(__dirname,'..','json',url.split('/').pop()),'utf8'))})});
   context.window=context;
-  for(const file of ['config.js','audio.js','engine.js','map.js','shell.js','progression.js','glossary.js','spells.js','encounters.js','inventory.js','group-menu.js','commands.js','battle-effects.js','ui.js','game.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..','public','roguelike',file),'utf8'),context);
+  for(const file of ['config.js','audio.js','engine.js','map.js','shell.js','progression.js','glossary.js','spells.js','encounters.js','inventory.js','group-menu.js','commands.js','battle-effects.js','threats.js','ui.js','game.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..','public','roguelike',file),'utf8'),context);
   await new Promise(resolve=>setImmediate(resolve));
   if(start)vm.runInContext("shellMode='game'",context);
   return {exec:code=>{vm.runInContext('clearBattleEffects()',context);return vm.runInContext(code,context);},rawExec:code=>vm.runInContext(code,context),storage};
@@ -383,4 +383,36 @@ test('physical jobs begin with their own usable skill and acquiring a job alone 
     g.exec(`newRun();profile.learnedByCharacter['hero-1']=['${job}'];changeJob('${job}');enter(E.availableNodes(run)[0].id);run.atb=100;run.gil=100;`);
     assert.equal(g.exec("canUseAction('job')"),true);assert.equal(g.exec('run.spells.length'),0);
   }
+});
+test('formations mix distinct illustrated monsters and guardians follow the crystal order',async()=>{
+  const g=await game();
+  g.exec("run.floor=7;run.members.push({...run.members[0],id:'hero-2'});var f=buildFormation('normal',()=>0);");
+  assert.ok(g.exec('f.length')>=2);assert.equal(g.exec('new Set(f.map(e=>e.id)).size'),g.exec('f.length'));
+  assert.ok(g.exec('f.every(e=>validSpriteIds.has(e.id)&&e.hp===e.maxHp&&e.atb===0)'));
+  assert.equal(g.exec("JSON.stringify([3,6,9,12].map(n=>{run.floor=n;return buildFormation('boss')[0].id;}))"),JSON.stringify(['boss_315','boss_306','boss_132','boss_229']));
+  g.exec("run.floor=8;var elite=buildFormation('elite');");assert.equal(g.exec("elite[0].rank"),'elite');
+});
+test('elemental weakness doubles spell damage, is revealed and persists in the bestiary',async()=>{
+  const g=await game();g.exec("Math.random=()=>.5;run.job='job_006';enter(E.availableNodes(run).find(n=>n.type==='normal').id);var foe=data.monsters.world_one_enemies.find(m=>m.id==='monster_164');run.enemies=[{...foe,hp:9999,maxHp:9999,atb:0,damage:10,rank:'normal'}];run.atb=100;run.mp=99;");
+  assert.equal(g.exec('weaknessKnown(run.enemies[0])'),false);
+  g.exec("act('spell:spell_b001')");const weak=9999-g.exec('run.enemies[0].hp');
+  assert.equal(g.exec('weaknessKnown(run.enemies[0])'),true);assert.equal(g.exec('run.stats.weakHits'),1);
+  g.exec("run.enemies[0].hp=9999;run.atb=100;learnRunSpell('spell_b004');act('spell:spell_b004')");const plain=9999-g.exec('run.enemies[0].hp');
+  assert.ok(weak>=plain*1.8,`${weak} vs ${plain}`);
+  assert.ok(JSON.parse(g.storage.get('ffv-profile-v1')).bestiary.monster_164.weakKnown);
+});
+test('elites use a furious blow, guardians strike the whole party and enrage below half HP',async()=>{
+  const g=await game();g.exec("run.floor=3;recruit();run.floor=0;Math.random=()=>.5;");
+  g.exec("run.enemies=[{name:'X',id:'x',hp:100,maxHp:100,damage:20,atb:0,rank:'elite',actions:2}];run.phase='battle';enemyAct(run.enemies[0]);");
+  assert.match(g.exec('run.log[0]'),/Golpe furioso/);
+  g.exec("run.members.forEach(m=>m.hp=m.maxHp);run.enemies=[{name:'G',id:'g',hp:100,maxHp:100,damage:20,atb:0,rank:'boss',actions:2,skill:{name:'Terremoto',power:.7}}];enemyAct(run.enemies[0]);");
+  assert.ok(g.exec('run.members.every(m=>m.hp<m.maxHp)'));
+  g.exec("run.enemies[0].hp=40;checkEnrage();");assert.equal(g.exec('run.enemies[0].enraged'),true);assert.ok(g.exec('enemySpeed(run.enemies[0])')>22);
+});
+test('winning records stats, unlocks the next crystal level and harder levels scale enemies',async()=>{
+  const g=await game();g.exec("run.phase='won';run.stats.maxHit=321;finishRun();finishRun();");
+  assert.equal(g.exec('profile.records.wins'),1);assert.equal(g.exec('profile.records.runs'),1);assert.equal(g.exec('profile.crystalLevel'),1);assert.equal(g.exec('profile.records.bestHit'),321);
+  g.exec("run.floor=4;run.crystalLevel=0;var easy=buildFormation('boss')[0].maxHp;run.crystalLevel=1;var hard=buildFormation('boss')[0].maxHp;");
+  assert.ok(g.exec('hard>easy'));
+  g.exec("setupCrystalLevel=1;startParty=['hero-1'];startJobs={'hero-1':'job_001'};newRun(true);");assert.equal(g.exec('run.crystalLevel'),1);assert.equal(g.exec('run.stats.battles'),0);
 });

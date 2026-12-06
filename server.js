@@ -1,1026 +1,744 @@
 /**
  * Final Fantasy V API
- * API REST completa com todos os dados do jogo
- * 
- * @author FF5 Community
- * @version 1.0.0
+ * API REST com os dados de Final Fantasy V (jobs, personagens, magias,
+ * equipamentos, itens, monstros e habilidades), em português e inglês.
+ *
+ * Também serve a página inicial (public/), a Wiki (wiki/) e o
+ * roguelike de demonstração (public/roguelike/).
  */
 
 const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
+const { load, norm, slug, matches, displayName, isRealImage, IMAGES_DIR, JSON_DIR } = require('./lib/data');
+const pkg = require('./package.json');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const db = load();
+const { raw, collections: C } = db;
 
 // =============================================
 // MIDDLEWARE
 // =============================================
+app.disable('x-powered-by');
 app.use(cors());
 app.use(express.json());
 
-// Servir arquivos estáticos (página web)
-app.use(express.static(path.join(__dirname, 'public')));
-app.use('/wiki', express.static(path.join(__dirname, 'wiki')));
+if (process.env.NODE_ENV !== 'test') {
+  app.use((req, res, next) => {
+    console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+    next();
+  });
+}
 
-// Log de requisições
-app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+// Cache leve para respostas da API (os dados são estáticos)
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'public, max-age=300');
   next();
 });
 
-// =============================================
-// CARREGAR DADOS DOS ARQUIVOS JSON
-// =============================================
-const jsonDir = path.join(__dirname, 'json');
+app.use(express.static(path.join(__dirname, 'public')));
+app.use('/wiki', express.static(path.join(__dirname, 'wiki')));
+app.use('/data', express.static(JSON_DIR));
+app.use('/img', express.static(IMAGES_DIR));
 
-// Dados e imagens em arquivos brutos (para a wiki e outros consumidores)
-app.use('/data', express.static(jsonDir));
-app.use('/img', express.static(path.join(__dirname, 'images')));
+// =============================================
+// HELPERS
+// =============================================
+const notFound = (res, message, extra = {}) => res.status(404).json({ error: message, ...extra });
 
-const loadData = () => {
-  try {
-    return {
-      jobs: JSON.parse(fs.readFileSync(path.join(jsonDir, 'jobs.json'), 'utf8')),
-      characters: JSON.parse(fs.readFileSync(path.join(jsonDir, 'characters.json'), 'utf8')),
-      magic: JSON.parse(fs.readFileSync(path.join(jsonDir, 'magic.json'), 'utf8')),
-      equipment: JSON.parse(fs.readFileSync(path.join(jsonDir, 'equipment.json'), 'utf8')),
-      items: JSON.parse(fs.readFileSync(path.join(jsonDir, 'items.json'), 'utf8')),
-      monsters: JSON.parse(fs.readFileSync(path.join(jsonDir, 'monsters.json'), 'utf8')),
-      abilities: JSON.parse(fs.readFileSync(path.join(jsonDir, 'abilities.json'), 'utf8')),
-      imageMap: JSON.parse(fs.readFileSync(path.join(jsonDir, 'image_map.json'), 'utf8')).map
-    };
-  } catch (error) {
-    console.error('Erro ao carregar arquivos JSON:', error.message);
-    process.exit(1);
+const toNumber = (value) => {
+  if (value === undefined || value === '') return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+};
+
+/**
+ * Aplica ?sort, ?order, ?limit e ?offset a uma lista.
+ * sort aceita qualquer campo numérico ou "name".
+ */
+function listResponse(req, list, extra = {}) {
+  let result = list;
+  const { sort, order } = req.query;
+  if (sort) {
+    const dir = order === 'desc' ? -1 : 1;
+    const value = (r) => (sort === 'name' ? norm(displayName(r, 'en')) : r[sort]);
+    result = [...result].sort((a, b) => {
+      const va = value(a); const vb = value(b);
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      return (va > vb ? 1 : va < vb ? -1 : 0) * dir;
+    });
+  }
+  const total = result.length;
+  const offset = Math.max(0, toNumber(req.query.offset) || 0);
+  const limitParam = toNumber(req.query.limit);
+  const limit = limitParam === undefined ? total : Math.max(0, Math.min(limitParam, 500));
+  const page = result.slice(offset, offset + limit);
+  return { total, count: page.length, offset, limit, ...extra, results: page };
+}
+
+/** Filtros comuns por texto, aplicados quando o parâmetro existe. */
+function textFilter(list, query, fields) {
+  if (!query) return list;
+  const q = norm(query);
+  return list.filter((r) => fields.some((f) => matches(r[f], q)));
+}
+
+function rangeFilter(list, req, field, minKey = `min_${field}`, maxKey = `max_${field}`) {
+  const min = toNumber(req.query[minKey]);
+  const max = toNumber(req.query[maxKey]);
+  return list.filter((r) => (min === undefined || (r[field] ?? -Infinity) >= min)
+    && (max === undefined || (r[field] ?? Infinity) <= max));
+}
+
+const imageUrl = (imageId) => (imageId ? `/api/images/id/${imageId}` : null);
+
+/** Encontra um job por id (job_002), slug (knight, cavaleiro) ou nome. */
+function findJob(key) {
+  const k = norm(key);
+  return C.jobs.find((j) => j.id === key || slug(j.name_en) === slug(key) || slug(j.name) === slug(key)
+    || norm(j.name_en) === k || norm(j.name) === k);
+}
+
+function findCharacter(key) {
+  const k = slug(key);
+  return C.characters.find((c) => c.id === key || slug(c.name) === k
+    || slug(c.name.split(' ')[0]) === k || slug(c.nickname) === k);
+}
+
+const jobAbilities = (job) => C.abilities.filter((a) => a.source_en === job.name_en || a.job_en === job.name_en
+  || (job.id === 'job_001' && a.source_en === 'Default'));
+
+const jobEquipment = (job) => C.equipment.filter((e) => Array.isArray(e.jobs)
+  && (e.jobs.includes(job.name_en) || e.jobs.includes('All')));
+
+// =============================================
+// DOCUMENTAÇÃO
+// =============================================
+const endpoints = {
+  meta: {
+    docs: 'GET /api',
+    health: 'GET /api/health',
+    stats: 'GET /api/stats',
+    by_id: 'GET /api/id/:id',
+    random: 'GET /api/random/:type (jobs, characters, spells, equipment, items, monsters, abilities)',
+    search: 'GET /api/search?q=termo&type=jobs|characters|npcs|monsters|bosses|magic|equipment|items|abilities&limit=20'
+  },
+  jobs: {
+    list: 'GET /api/jobs?crystal=&q=',
+    single: 'GET /api/jobs/:id  (job_002, knight, cavaleiro)',
+    by_crystal: 'GET /api/jobs/crystal/:crystal  (vento|wind, agua|water, fogo|fire, terra|earth, gba)',
+    abilities: 'GET /api/jobs/:id/abilities',
+    equipment: 'GET /api/jobs/:id/equipment'
+  },
+  characters: {
+    list: 'GET /api/characters',
+    single: 'GET /api/characters/:id  (char_001, bartz)',
+    npcs: 'GET /api/characters/npcs',
+    npc: 'GET /api/characters/npcs/:id'
+  },
+  magic: {
+    overview: 'GET /api/magic',
+    all: 'GET /api/magic/all?school=&q=&min_mp_cost=&max_mp_cost=&level=',
+    school: 'GET /api/magic/:school  (white, black, time, summon, blue, song, terrain)',
+    spell: 'GET /api/magic/spell/:id'
+  },
+  equipment: {
+    overview: 'GET /api/equipment',
+    all: 'GET /api/equipment/all?category=weapon|armor|legendary&type=&job=&q=&min_attack=&min_defense=&sort=attack&order=desc',
+    weapons: 'GET /api/equipment/weapons',
+    weapons_by_type: 'GET /api/equipment/weapons/:type',
+    armor: 'GET /api/equipment/armor',
+    armor_by_type: 'GET /api/equipment/armor/:type  (shields, helmets, armor_body, accessories)',
+    legendary: 'GET /api/equipment/legendary',
+    single: 'GET /api/equipment/item/:id'
+  },
+  items: {
+    overview: 'GET /api/items',
+    all: 'GET /api/items/all?category=&q=',
+    category: 'GET /api/items/:category  (recovery, offensive|battle, stat|boosters, key, elemental, rare)',
+    single: 'GET /api/items/:id'
+  },
+  monsters: {
+    overview: 'GET /api/monsters',
+    all: 'GET /api/monsters/all?world=1&kind=enemy|boss|summon|special&q=&weakness=&location=&min_level=&max_level=&min_hp=&max_hp=&sort=hp&order=desc&limit=20&offset=0',
+    by_world: 'GET /api/monsters/world/:number',
+    bosses: 'GET /api/monsters/bosses',
+    bosses_by_world: 'GET /api/monsters/bosses/world/:number  (1, 2, 3, optional)',
+    notable: 'GET /api/monsters/notable',
+    summons: 'GET /api/monsters/summons',
+    special: 'GET /api/monsters/special',
+    single: 'GET /api/monsters/:id'
+  },
+  abilities: {
+    overview: 'GET /api/abilities',
+    all: 'GET /api/abilities/all?category=&q=&job=&max_abp_cost=',
+    command: 'GET /api/abilities/command',
+    support: 'GET /api/abilities/support',
+    innate: 'GET /api/abilities/innate',
+    by_job: 'GET /api/abilities/job/:job',
+    single: 'GET /api/abilities/:id'
+  },
+  images: {
+    serve: 'GET /api/images/:folder/:filename',
+    list: 'GET /api/images/list',
+    by_id: 'GET /api/images/id/:image_id',
+    map: 'GET /api/images/map'
   }
 };
 
-const data = loadData();
+const totals = () => ({
+  jobs: C.jobs.length,
+  characters: C.characters.length,
+  npcs: C.npcs.length,
+  spells: C.spells.length,
+  spells_by_school: Object.fromEntries(Object.keys(db.schools)
+    .map((s) => [s, C.spells.filter((x) => x.school === s).length])),
+  equipment: C.equipment.length,
+  weapons: C.equipment.filter((e) => e.category === 'weapon').length,
+  armor: C.equipment.filter((e) => e.category === 'armor').length,
+  legendary_weapons: C.equipment.filter((e) => e.category === 'legendary').length,
+  items: C.items.length,
+  monsters: C.monsters.length,
+  regular_enemies: C.monsters.filter((m) => m.kind === 'enemy').length,
+  bosses: C.monsters.filter((m) => m.kind === 'boss').length,
+  abilities: C.abilities.length
+});
 
-const nameIncludes = (name, query) => {
-  if (name == null) return false;
-  const strings = typeof name === 'string' ? [name] : Object.values(name);
-  return strings.some((s) => typeof s === 'string' && s.toLowerCase().includes(query));
-};
+const docs = (req, res) => res.json({
+  name: 'Final Fantasy V API',
+  version: pkg.version,
+  description: 'API REST com os dados de Final Fantasy V, em português e inglês',
+  conventions: {
+    pagination: '?limit=N&offset=N nas rotas de lista (/all, /search)',
+    sorting: '?sort=campo&order=asc|desc nas rotas /all',
+    search: 'buscas ignoram maiúsculas e acentos e consideram nomes em pt-BR e en'
+  },
+  total_records: totals(),
+  endpoints,
+  static_files: {
+    home: 'GET / (página inicial)',
+    wiki: 'GET /wiki/',
+    roguelike: 'GET /roguelike/',
+    data: 'GET /data/:file (JSON bruto)',
+    images: 'GET /img/:path (imagem bruta)'
+  },
+  credits: { game: 'Final Fantasy V © Square Enix', api: 'Dados compilados pela comunidade' }
+});
 
-const flattenMonsters = (world) => {
-  const list = [];
-  Object.values(world).forEach((area) => {
-    if (Array.isArray(area)) list.push(...area);
+app.get('/api', docs);
+app.get('/api/docs', docs);
+
+app.get('/api/health', (req, res) => res.json({ status: 'ok', version: pkg.version, uptime_s: Math.round(process.uptime()) }));
+
+app.get('/api/stats', (req, res) => {
+  const monsters = C.monsters.filter((m) => typeof m.hp === 'number');
+  const top = (list, field, n = 5) => [...list].filter((r) => typeof r[field] === 'number')
+    .sort((a, b) => b[field] - a[field]).slice(0, n)
+    .map((r) => ({ id: r.id, name: displayName(r, 'en'), [field]: r[field] }));
+  const weakness = {};
+  C.monsters.forEach((m) => {
+    const w = m.weakness?.en;
+    if (!w || w === 'None') return;
+    w.split(/[,/]/).map((s) => s.trim()).filter(Boolean).forEach((el) => { weakness[el] = (weakness[el] || 0) + 1; });
   });
-  return list;
-};
-
-const collectWorldMonsters = (world) => {
-  if (Array.isArray(world)) return world;
-  return flattenMonsters(world);
-};
-
-// =============================================
-// ROTA RAIZ - Documentação
-// =============================================
-app.get('/', (req, res) => {
   res.json({
-    name: '🎮 Final Fantasy V API',
-    version: '1.0.0',
-    description: 'API REST completa com todos os dados de Final Fantasy V',
-    total_records: {
-      jobs: data.jobs.jobs.length,
-      characters: data.characters.characters.length,
-      npcs: data.characters.npcs.length,
-      white_magic: data.magic.white_magic.spells.length,
-      black_magic: data.magic.black_magic.spells.length,
-      time_magic: data.magic.time_magic.spells.length,
-      summon_magic: data.magic.summon_magic.spells.length,
-      blue_magic: data.magic.blue_magic.spells.length,
-      monsters: data.monsters.metadata.total_monsters,
-      bosses: Object.values(data.monsters.bosses).flat().length
+    totals: totals(),
+    monsters: {
+      highest_hp: top(monsters, 'hp'),
+      highest_level: top(monsters, 'level'),
+      most_gil: top(monsters, 'gil'),
+      weakness_count: Object.fromEntries(Object.entries(weakness).sort((a, b) => b[1] - a[1]))
     },
-    endpoints: {
-      jobs: {
-        list: 'GET /api/jobs',
-        single: 'GET /api/jobs/:id',
-        by_crystal: 'GET /api/jobs/crystal/:crystal'
-      },
-      characters: {
-        list: 'GET /api/characters',
-        single: 'GET /api/characters/:id',
-        npcs: 'GET /api/characters/npcs'
-      },
-      magic: {
-        all: 'GET /api/magic',
-        white: 'GET /api/magic/white',
-        black: 'GET /api/magic/black',
-        time: 'GET /api/magic/time',
-        summon: 'GET /api/magic/summon',
-        blue: 'GET /api/magic/blue',
-        spell: 'GET /api/magic/spell/:id'
-      },
-      equipment: {
-        weapons: 'GET /api/equipment/weapons',
-        weapons_by_type: 'GET /api/equipment/weapons/:type',
-        armor: 'GET /api/equipment/armor',
-        armor_by_type: 'GET /api/equipment/armor/:type'
-      },
-      items: {
-        all: 'GET /api/items',
-        recovery: 'GET /api/items/recovery',
-        battle: 'GET /api/items/battle',
-        key_items: 'GET /api/items/key',
-        stat_boosters: 'GET /api/items/boosters'
-      },
-      monsters: {
-        all: 'GET /api/monsters',
-        by_world: 'GET /api/monsters/world/:number',
-        bosses: 'GET /api/monsters/bosses',
-        bosses_by_world: 'GET /api/monsters/bosses/world/:number',
-        notable: 'GET /api/monsters/notable',
-        summons: 'GET /api/monsters/summons',
-        special: 'GET /api/monsters/special'
-      },
-      abilities: {
-        all: 'GET /api/abilities',
-        command: 'GET /api/abilities/command',
-        support: 'GET /api/abilities/support',
-        innate: 'GET /api/abilities/innate'
-      },
-      images: {
-        serve: 'GET /api/images/:folder/:filename',
-        list: 'GET /api/images/list',
-        by_id: 'GET /api/images/id/:image_id',
-        map: 'GET /api/images/map'
-      },
-      search: 'GET /api/search?q=query&type=optional_type'
+    equipment: {
+      strongest_weapons: top(C.equipment.filter((e) => e.category !== 'armor'), 'attack'),
+      best_defense: top(C.equipment, 'defense')
     },
-    static_files: {
-      wiki: 'GET /wiki (enciclopédia; lê json/* e images/* diretamente, sem API)',
-      data: 'GET /data/:file (arquivos JSON brutos da pasta json/)',
-      images: 'GET /img/:path (arquivos de imagem brutos da pasta images/)'
-    },
-    credits: {
-      game: 'Final Fantasy V © Square Enix',
-      api: 'Dados compilados pela comunidade'
-    }
+    spells: { most_expensive: top(C.spells, 'mp_cost') }
   });
 });
 
-// =============================================
-// JOBS - Classes/Profissões
-// =============================================
+app.get('/api/id/:id', (req, res) => {
+  const entry = db.index.get(req.params.id);
+  if (!entry) return notFound(res, 'ID não encontrado', { id: req.params.id });
+  res.json({ type: entry.type, ...entry.record, image_url: imageUrl(entry.record.image_id) });
+});
 
-/**
- * @api {get} /api/jobs Listar todos os jobs
- * @apiName GetJobs
- * @apiGroup Jobs
- * @apiSuccess {Array} jobs Lista de todos os 26 jobs
- */
+app.get('/api/random/:type?', (req, res) => {
+  const type = req.params.type || 'monsters';
+  const list = C[type] || C[`${type}s`];
+  if (!list) return notFound(res, 'Tipo inválido', { available: Object.keys(C) });
+  const count = Math.min(Math.max(toNumber(req.query.count) || 1, 1), 50);
+  const picks = [...list].sort(() => Math.random() - 0.5).slice(0, count);
+  res.json(count === 1 ? picks[0] : { count: picks.length, results: picks });
+});
+
+// =============================================
+// JOBS
+// =============================================
+const CRYSTALS = {
+  vento: 'Wind', wind: 'Wind', agua: 'Water', water: 'Water', fogo: 'Fire', fire: 'Fire',
+  terra: 'Earth', earth: 'Earth', padrao: 'Default', default: 'Default', gba: 'GBA Exclusive'
+};
+const filterCrystal = (list, crystal) => {
+  const k = norm(crystal);
+  const en = CRYSTALS[k] || CRYSTALS[k.split(' ')[0]];
+  return list.filter((j) => (en ? j.crystal_en === en : norm(j.crystal).includes(k) || norm(j.crystal_en).includes(k)));
+};
+
 app.get('/api/jobs', (req, res) => {
-  res.json({
-    total: data.jobs.jobs.length,
-    jobs: data.jobs.jobs
-  });
+  let list = C.jobs;
+  if (req.query.crystal) list = filterCrystal(list, req.query.crystal);
+  list = textFilter(list, req.query.q || req.query.name, ['name', 'name_en', 'name_jp']);
+  res.json({ total: list.length, jobs: list });
 });
 
-/**
- * @api {get} /api/jobs/:id Buscar job por ID
- * @apiName GetJob
- * @apiGroup Jobs
- * @apiParam {String} id ID do job (ex: job_002)
- */
-app.get('/api/jobs/:id', (req, res) => {
-  const job = data.jobs.jobs.find(j => j.id === req.params.id);
-  if (!job) {
-    return res.status(404).json({ 
-      error: 'Job não encontrado',
-      id: req.params.id,
-      valid_format: 'job_XXX (ex: job_001, job_002)'
-    });
-  }
-  res.json(job);
-});
-
-/**
- * @api {get} /api/jobs/crystal/:crystal Buscar jobs por cristal
- * @apiName GetJobsByCrystal
- * @apiGroup Jobs
- * @apiParam {String} crystal Nome do cristal (wind, water, fire, earth, gba)
- */
 app.get('/api/jobs/crystal/:crystal', (req, res) => {
-  const crystal = req.params.crystal.toLowerCase();
-  const filtered = data.jobs.jobs.filter(j => 
-    j.crystal.toLowerCase().includes(crystal)
-  );
-  
-  if (filtered.length === 0) {
-    return res.status(404).json({
-      error: 'Nenhum job encontrado para este cristal',
+  const list = filterCrystal(C.jobs, req.params.crystal);
+  if (!list.length) {
+    return notFound(res, 'Nenhum job encontrado para este cristal', {
       crystal: req.params.crystal,
-      available_crystals: ['wind', 'water', 'fire', 'earth', 'gba exclusive']
+      available_crystals: ['vento/wind', 'agua/water', 'fogo/fire', 'terra/earth', 'padrao/default', 'gba']
     });
   }
-  
-  res.json({
-    crystal: crystal,
-    total: filtered.length,
-    jobs: filtered
-  });
+  res.json({ crystal: req.params.crystal, total: list.length, jobs: list });
+});
+
+app.get('/api/jobs/:id', (req, res) => {
+  const job = findJob(req.params.id);
+  if (!job) return notFound(res, 'Job não encontrado', { id: req.params.id, valid_format: 'job_XXX, nome em inglês ou português (ex: job_002, knight, cavaleiro)' });
+  res.json({ ...job, image_url: imageUrl(job.image_id) });
+});
+
+app.get('/api/jobs/:id/abilities', (req, res) => {
+  const job = findJob(req.params.id);
+  if (!job) return notFound(res, 'Job não encontrado', { id: req.params.id });
+  const list = jobAbilities(job);
+  res.json({ job: { id: job.id, name: job.name, name_en: job.name_en }, total: list.length, abilities: list });
+});
+
+app.get('/api/jobs/:id/equipment', (req, res) => {
+  const job = findJob(req.params.id);
+  if (!job) return notFound(res, 'Job não encontrado', { id: req.params.id });
+  const list = jobEquipment(job);
+  res.json({ job: { id: job.id, name: job.name, name_en: job.name_en }, total: list.length, equipment: list });
 });
 
 // =============================================
-// CHARACTERS - Personagens
+// CHARACTERS
 // =============================================
-
-/**
- * @api {get} /api/characters Listar personagens jogáveis
- * @apiName GetCharacters
- * @apiGroup Characters
- */
 app.get('/api/characters', (req, res) => {
-  res.json({
-    total: data.characters.characters.length,
-    characters: data.characters.characters
-  });
+  res.json({ total: C.characters.length, characters: C.characters });
 });
 
-/**
- * @api {get} /api/characters/npcs Listar NPCs
- * @apiName GetNPCs
- * @apiGroup Characters
- */
 app.get('/api/characters/npcs', (req, res) => {
-  res.json({
-    total: data.characters.npcs.length,
-    npcs: data.characters.npcs
-  });
+  res.json({ total: C.npcs.length, npcs: C.npcs });
 });
 
-/**
- * @api {get} /api/characters/:id Buscar personagem por ID
- * @apiName GetCharacter
- * @apiGroup Characters
- */
+app.get('/api/characters/npcs/:id', (req, res) => {
+  const npc = C.npcs.find((n) => n.id === req.params.id || slug(n.name_en || n.name) === slug(req.params.id));
+  if (!npc) return notFound(res, 'NPC não encontrado', { id: req.params.id });
+  res.json({ ...npc, image_url: imageUrl(npc.image_id) });
+});
+
 app.get('/api/characters/:id', (req, res) => {
-  const char = data.characters.characters.find(c => c.id === req.params.id);
-  if (!char) {
-    return res.status(404).json({ 
-      error: 'Personagem não encontrado',
-      id: req.params.id
-    });
-  }
-  res.json(char);
+  const char = findCharacter(req.params.id);
+  if (!char) return notFound(res, 'Personagem não encontrado', { id: req.params.id });
+  res.json({ ...char, image_url: imageUrl(char.image_id) });
 });
 
 // =============================================
-// MAGIC - Magias
+// MAGIC
 // =============================================
-
-/**
- * @api {get} /api/magic Listar todas as magias
- * @apiName GetMagic
- * @apiGroup Magic
- */
 app.get('/api/magic', (req, res) => {
   res.json({
-    metadata: data.magic.metadata,
-    schools: {
-      white_magic: { total: data.magic.white_magic.spells.length, endpoint: '/api/magic/white' },
-      black_magic: { total: data.magic.black_magic.spells.length, endpoint: '/api/magic/black' },
-      time_magic: { total: data.magic.time_magic.spells.length, endpoint: '/api/magic/time' },
-      summon_magic: { total: data.magic.summon_magic.spells.length, endpoint: '/api/magic/summon' },
-      blue_magic: { total: data.magic.blue_magic.spells.length, endpoint: '/api/magic/blue' }
-    }
+    metadata: raw.magic.metadata,
+    total: C.spells.length,
+    schools: Object.fromEntries(Object.entries(db.schools).map(([id, s]) => [s.key, {
+      id,
+      label: s.label,
+      total: C.spells.filter((x) => x.school === id).length,
+      endpoint: `/api/magic/${id}`
+    }]))
   });
 });
 
-/**
- * @api {get} /api/magic/white Magias Brancas
- * @apiName GetWhiteMagic
- * @apiGroup Magic
- */
-app.get('/api/magic/white', (req, res) => {
-  res.json(data.magic.white_magic);
-});
-
-/**
- * @api {get} /api/magic/black Magias Negras
- * @apiName GetBlackMagic
- * @apiGroup Magic
- */
-app.get('/api/magic/black', (req, res) => {
-  res.json(data.magic.black_magic);
-});
-
-/**
- * @api {get} /api/magic/time Magias do Tempo
- * @apiName GetTimeMagic
- * @apiGroup Magic
- */
-app.get('/api/magic/time', (req, res) => {
-  res.json(data.magic.time_magic);
-});
-
-/**
- * @api {get} /api/magic/summon Invocações
- * @apiName GetSummonMagic
- * @apiGroup Magic
- */
-app.get('/api/magic/summon', (req, res) => {
-  res.json(data.magic.summon_magic);
-});
-
-/**
- * @api {get} /api/magic/blue Blue Magic
- * @apiName GetBlueMagic
- * @apiGroup Magic
- */
-app.get('/api/magic/blue', (req, res) => {
-  res.json(data.magic.blue_magic);
-});
-
-/**
- * @api {get} /api/magic/spell/:id Buscar magia específica
- * @apiName GetSpell
- * @apiGroup Magic
- */
-app.get('/api/magic/spell/:id', (req, res) => {
-  const id = req.params.id;
-  const types = [
-    { key: 'white_magic', name: 'white' },
-    { key: 'black_magic', name: 'black' },
-    { key: 'time_magic', name: 'time' },
-    { key: 'summon_magic', name: 'summon' },
-    { key: 'blue_magic', name: 'blue' }
-  ];
-  
-  for (const type of types) {
-    const spell = data.magic[type.key].spells.find(s => s.id === id);
-    if (spell) {
-      return res.json({ 
-        ...spell, 
-        school: type.name,
-        school_description: data.magic[type.key].description
-      });
-    }
+app.get('/api/magic/all', (req, res) => {
+  let list = C.spells;
+  if (req.query.school) {
+    const school = db.schoolAlias[norm(req.query.school)];
+    list = list.filter((s) => s.school === school);
   }
-  
-  res.status(404).json({ 
-    error: 'Magia não encontrada',
-    id
-  });
+  if (req.query.level) list = list.filter((s) => s.level === toNumber(req.query.level));
+  list = textFilter(list, req.query.q, ['name', 'effect']);
+  list = rangeFilter(list, req, 'mp_cost');
+  res.json(listResponse(req, list));
+});
+
+app.get('/api/magic/spell/:id', (req, res) => {
+  const spell = C.spells.find((s) => s.id === req.params.id)
+    || C.spells.find((s) => slug(s.name?.en) === slug(req.params.id) || slug(s.name?.['pt-BR']) === slug(req.params.id));
+  if (!spell) return notFound(res, 'Magia não encontrada', { id: req.params.id });
+  const school = db.schools[spell.school];
+  res.json({ ...spell, school_label: school.label, school_description: raw.magic[school.key].description });
+});
+
+app.get('/api/magic/:school', (req, res) => {
+  const school = db.schoolAlias[norm(req.params.school)];
+  if (!school) return notFound(res, 'Escola de magia não encontrada', { requested: req.params.school, available: Object.keys(db.schools) });
+  res.json(raw.magic[db.schools[school].key]);
 });
 
 // =============================================
-// EQUIPMENT - Equipamentos
+// EQUIPMENT
 // =============================================
-
-/**
- * @api {get} /api/equipment Listar equipamentos
- * @apiName GetEquipment
- * @apiGroup Equipment
- */
 app.get('/api/equipment', (req, res) => {
   res.json({
-    weapons: {
-      types: Object.keys(data.equipment.weapons),
-      endpoint: '/api/equipment/weapons'
-    },
-    armor: {
-      types: Object.keys(data.equipment.armor),
-      endpoint: '/api/equipment/armor'
-    }
+    total: C.equipment.length,
+    weapons: { types: db.weaponTypes, total: C.equipment.filter((e) => e.category === 'weapon').length, endpoint: '/api/equipment/weapons' },
+    armor: { types: db.armorTypes, total: C.equipment.filter((e) => e.category === 'armor').length, endpoint: '/api/equipment/armor' },
+    legendary: { total: C.equipment.filter((e) => e.category === 'legendary').length, endpoint: '/api/equipment/legendary' },
+    search: '/api/equipment/all'
   });
 });
 
-/**
- * @api {get} /api/equipment/weapons Todas as armas
- * @apiName GetWeapons
- * @apiGroup Equipment
- */
-app.get('/api/equipment/weapons', (req, res) => {
-  const weaponTypes = Object.keys(data.equipment.weapons).filter(type => type !== 'description');
+app.get('/api/equipment/all', (req, res) => {
+  let list = C.equipment;
+  if (req.query.category) list = list.filter((e) => e.category === req.query.category);
+  if (req.query.type) list = list.filter((e) => e.type === req.query.type);
+  if (req.query.job) {
+    const job = findJob(req.query.job);
+    const name = job ? job.name_en : req.query.job;
+    list = list.filter((e) => Array.isArray(e.jobs) && (e.jobs.includes(name) || e.jobs.includes('All')));
+  }
+  list = textFilter(list, req.query.q, ['name', 'element', 'special']);
+  ['attack', 'defense', 'evasion', 'magic_defense', 'price'].forEach((f) => { list = rangeFilter(list, req, f); });
+  res.json(listResponse(req, list));
+});
+
+const groupResponse = (group, types, totalKey, typesKey, listKey) => {
   const result = {};
   let total = 0;
-  
-  weaponTypes.forEach(type => {
-    result[type] = {
-      description: data.equipment.weapons[type].description,
-      total: data.equipment.weapons[type].items.length,
-      items: data.equipment.weapons[type].items
-    };
-    total += data.equipment.weapons[type].items.length;
+  types.forEach((type) => {
+    result[type] = { description: group[type].description, total: group[type].items.length, items: group[type].items };
+    total += group[type].items.length;
   });
-  
-  res.json({
-    total_weapons: total,
-    weapon_types: weaponTypes,
-    weapons: result
-  });
+  return { [totalKey]: total, [typesKey]: types, [listKey]: result };
+};
+
+app.get('/api/equipment/weapons', (req, res) => {
+  res.json(groupResponse(raw.equipment.weapons, db.weaponTypes, 'total_weapons', 'weapon_types', 'weapons'));
 });
 
-/**
- * @api {get} /api/equipment/weapons/:type Armas por tipo
- * @apiName GetWeaponsByType
- * @apiGroup Equipment
- */
 app.get('/api/equipment/weapons/:type', (req, res) => {
-  const type = req.params.type;
-  const weapons = data.equipment.weapons[type];
-  
-  if (!weapons) {
-    return res.status(404).json({ 
-      error: 'Tipo de arma não encontrado',
-      requested: type,
-      available_types: Object.keys(data.equipment.weapons)
-    });
-  }
+  const weapons = raw.equipment.weapons[req.params.type];
+  if (!weapons?.items) return notFound(res, 'Tipo de arma não encontrado', { requested: req.params.type, available_types: db.weaponTypes });
   res.json(weapons);
 });
 
-/**
- * @api {get} /api/equipment/armor Todas as armaduras
- * @apiName GetArmor
- * @apiGroup Equipment
- */
 app.get('/api/equipment/armor', (req, res) => {
-  const armorTypes = Object.keys(data.equipment.armor).filter(type => type !== 'description');
-  const result = {};
-  let total = 0;
-  
-  armorTypes.forEach(type => {
-    result[type] = {
-      description: data.equipment.armor[type].description,
-      total: data.equipment.armor[type].items.length,
-      items: data.equipment.armor[type].items
-    };
-    total += data.equipment.armor[type].items.length;
-  });
-  
-  res.json({
-    total_armor: total,
-    armor_types: armorTypes,
-    armor: result
-  });
+  res.json(groupResponse(raw.equipment.armor, db.armorTypes, 'total_armor', 'armor_types', 'armor'));
 });
 
-/**
- * @api {get} /api/equipment/armor/:type Armaduras por tipo
- * @apiName GetArmorByType
- * @apiGroup Equipment
- */
+const ARMOR_ALIAS = { body: 'armor_body', shield: 'shields', helmet: 'helmets', accessory: 'accessories' };
 app.get('/api/equipment/armor/:type', (req, res) => {
-  const type = req.params.type;
-  const armor = data.equipment.armor[type];
-  
-  if (!armor) {
-    return res.status(404).json({ 
-      error: 'Tipo de armadura não encontrado',
-      requested: type,
-      available_types: Object.keys(data.equipment.armor)
-    });
-  }
+  const armor = raw.equipment.armor[ARMOR_ALIAS[req.params.type] || req.params.type];
+  if (!armor?.items) return notFound(res, 'Tipo de armadura não encontrado', { requested: req.params.type, available_types: db.armorTypes });
   res.json(armor);
 });
 
-// =============================================
-// ITEMS - Itens
-// =============================================
+app.get('/api/equipment/legendary', (req, res) => res.json(raw.equipment.legendary_weapons));
 
-/**
- * @api {get} /api/items Listar itens
- * @apiName GetItems
- * @apiGroup Items
- */
+['shields', 'helmets', 'accessories'].forEach((type) => {
+  app.get(`/api/equipment/${type}`, (req, res) => res.json(raw.equipment.armor[type]));
+});
+
+app.get('/api/equipment/item/:id', (req, res) => {
+  const item = C.equipment.find((e) => e.id === req.params.id)
+    || C.equipment.find((e) => slug(e.name?.en) === slug(req.params.id) || slug(e.name?.['pt-BR']) === slug(req.params.id));
+  if (!item) return notFound(res, 'Equipamento não encontrado', { id: req.params.id });
+  res.json(item);
+});
+
+// =============================================
+// ITEMS
+// =============================================
 app.get('/api/items', (req, res) => {
   res.json({
-    metadata: data.items.metadata,
-    categories: {
-      recovery: { endpoint: '/api/items/recovery' },
-      battle: { endpoint: '/api/items/battle' },
-      stat_boosters: { endpoint: '/api/items/boosters' },
-      key_items: { endpoint: '/api/items/key' },
-      catchable_monsters: { endpoint: '/api/items/catchable' }
-    }
+    metadata: raw.items.metadata,
+    total: C.items.length,
+    categories: Object.fromEntries(Object.entries(db.itemCategories).map(([id, key]) => [id, {
+      total: raw.items[key].items.length,
+      description: raw.items[key].description,
+      endpoint: `/api/items/${id}`
+    }])),
+    search: '/api/items/all'
   });
 });
 
-/**
- * @api {get} /api/items/recovery Itens de recuperação
- * @apiName GetRecoveryItems
- * @apiGroup Items
- */
-app.get('/api/items/recovery', (req, res) => {
-  res.json(data.items.recovery_items);
+app.get('/api/items/all', (req, res) => {
+  let list = C.items;
+  if (req.query.category) {
+    const cat = db.itemAlias[req.query.category] || req.query.category;
+    list = list.filter((i) => i.category === cat);
+  }
+  list = textFilter(list, req.query.q, ['name', 'effect']);
+  list = rangeFilter(list, req, 'price');
+  res.json(listResponse(req, list));
 });
 
-/**
- * @api {get} /api/items/battle Itens de batalha
- * @apiName GetBattleItems
- * @apiGroup Items
- */
-app.get('/api/items/battle', (req, res) => {
-  res.json(data.items.battle_items);
-});
-
-/**
- * @api {get} /api/items/boosters Itens de boost de stats
- * @apiName GetStatBoosters
- * @apiGroup Items
- */
-app.get('/api/items/boosters', (req, res) => {
-  res.json(data.items.stat_boosters);
-});
-
-/**
- * @api {get} /api/items/key Itens chave
- * @apiName GetKeyItems
- * @apiGroup Items
- */
-app.get('/api/items/key', (req, res) => {
-  res.json(data.items.key_items);
-});
-
-/**
- * @api {get} /api/items/catchable Monstros capturáveis
- * @apiName GetCatchableMonsters
- * @apiGroup Items
- */
-app.get('/api/items/catchable', (req, res) => {
-  res.json(data.items.catchable_monsters);
+app.get('/api/items/:category', (req, res) => {
+  const key = req.params.category;
+  const category = db.itemAlias[key] || key;
+  if (db.itemCategories[category]) return res.json(raw.items[db.itemCategories[category]]);
+  const item = C.items.find((i) => i.id === key)
+    || C.items.find((i) => slug(i.name?.en) === slug(key) || slug(i.name?.['pt-BR']) === slug(key));
+  if (item) return res.json(item);
+  notFound(res, 'Categoria ou item não encontrado', {
+    requested: key,
+    available_categories: [...Object.keys(db.itemCategories), ...Object.keys(db.itemAlias)]
+  });
 });
 
 // =============================================
-// MONSTERS - Monstros
+// MONSTERS
 // =============================================
-
-/**
- * @api {get} /api/monsters Listar monstros
- * @apiName GetMonsters
- * @apiGroup Monsters
- */
 app.get('/api/monsters', (req, res) => {
   res.json({
-    metadata: data.monsters.metadata,
+    metadata: raw.monsters.metadata,
+    total: C.monsters.length,
     categories: {
-      regular_enemies: {
-        worlds: ['world_1', 'world_2', 'world_3'],
-        endpoint: '/api/monsters/world/:number'
-      },
-      bosses: {
-        endpoint: '/api/monsters/bosses'
-      },
-      notable: {
-        endpoint: '/api/monsters/notable'
-      }
-    }
+      regular_enemies: { worlds: [1, 2, 3], endpoint: '/api/monsters/world/:number' },
+      bosses: { total: C.monsters.filter((m) => m.kind === 'boss').length, endpoint: '/api/monsters/bosses' },
+      summons: { endpoint: '/api/monsters/summons' },
+      special: { endpoint: '/api/monsters/special' },
+      notable: { endpoint: '/api/monsters/notable' }
+    },
+    search: '/api/monsters/all'
   });
 });
 
-/**
- * @api {get} /api/monsters/world/:world Monstros por mundo
- * @apiName GetMonstersByWorld
- * @apiGroup Monsters
- */
+app.get('/api/monsters/all', (req, res) => {
+  let list = C.monsters;
+  if (req.query.world) list = list.filter((m) => m.world === toNumber(req.query.world));
+  if (req.query.kind) list = list.filter((m) => m.kind === req.query.kind);
+  list = textFilter(list, req.query.q, ['name']);
+  list = textFilter(list, req.query.weakness, ['weakness']);
+  list = textFilter(list, req.query.location, ['location']);
+  ['level', 'hp', 'exp', 'gil'].forEach((f) => { list = rangeFilter(list, req, f); });
+  res.json(listResponse(req, list));
+});
+
+const WORLD_KEYS = { 1: 'world_one', 2: 'world_two', 3: 'world_three' };
+
 app.get('/api/monsters/world/:world', (req, res) => {
-  const world = req.params.world;
-  const worldMap = { '1': 'world_one_enemies', '2': 'world_two_enemies', '3': 'world_three_enemies' };
-  const worldData = data.monsters[worldMap[world]];
-
-  if (!worldData) {
-    return res.status(404).json({ 
-      error: 'Mundo não encontrado',
-      requested: world,
-      available_worlds: ['1', '2', '3']
-    });
-  }
-  const monsters = collectWorldMonsters(worldData);
-  res.json({
-    world: parseInt(world),
-    total: monsters.length,
-    monsters
-  });
+  const key = WORLD_KEYS[req.params.world];
+  if (!key) return notFound(res, 'Mundo não encontrado', { requested: req.params.world, available_worlds: ['1', '2', '3'] });
+  const monsters = raw.monsters[`${key}_enemies`];
+  res.json({ world: Number(req.params.world), total: monsters.length, monsters });
 });
 
-/**
- * @api {get} /api/monsters/bosses Todos os bosses
- * @apiName GetBosses
- * @apiGroup Monsters
- */
-app.get('/api/monsters/bosses', (req, res) => {
-  res.json(data.monsters.bosses);
-});
+app.get('/api/monsters/bosses', (req, res) => res.json(raw.monsters.bosses));
 
-/**
- * @api {get} /api/monsters/bosses/world/:world Bosses por mundo
- * @apiName GetBossesByWorld
- * @apiGroup Monsters
- */
 app.get('/api/monsters/bosses/world/:world', (req, res) => {
-  const world = req.params.world;
-  const bossMap = { '1': 'world_one_bosses', '2': 'world_two_bosses', '3': 'world_three_bosses' };
-  const bossKey = bossMap[world] || `world_${world}_bosses`;
-  const bosses = data.monsters.bosses[bossKey];
-  
-  if (!bosses) {
-    return res.status(404).json({ 
-      error: 'Bosses não encontrados para este mundo',
-      requested: world
-    });
-  }
-  res.json({
-    world: parseInt(world),
-    total: bosses.length,
-    bosses
-  });
+  const w = req.params.world;
+  const key = WORLD_KEYS[w] ? `${WORLD_KEYS[w]}_bosses` : `${w}_bosses`;
+  const bosses = raw.monsters.bosses[key];
+  if (!Array.isArray(bosses)) return notFound(res, 'Bosses não encontrados para este mundo', { requested: w, available: ['1', '2', '3', 'optional'] });
+  res.json({ world: toNumber(w) ?? w, total: bosses.length, bosses });
 });
 
-/**
- * @api {get} /api/monsters/notable Monstros notáveis
- * @apiName GetNotableMonsters
- * @apiGroup Monsters
- */
-app.get('/api/monsters/notable', (req, res) => {
-  res.json(data.monsters.notable_monsters);
-});
+app.get('/api/monsters/notable', (req, res) => res.json(raw.monsters.notable_monsters));
 
-/**
- * @api {get} /api/monsters/summons Summons (espers)
- * @apiName GetMonsterSummons
- * @apiGroup Monsters
- */
 app.get('/api/monsters/summons', (req, res) => {
-  res.json({
-    total: data.monsters.summons.length,
-    summons: data.monsters.summons
-  });
+  res.json({ total: raw.monsters.summons.length, summons: raw.monsters.summons });
 });
 
-/**
- * @api {get} /api/monsters/special Monstros especiais
- * @apiName GetSpecialMonsters
- * @apiGroup Monsters
- */
 app.get('/api/monsters/special', (req, res) => {
-  const special = data.monsters.special_monsters;
-  res.json({
-    description: special.description,
-    total: special.items.length,
-    monsters: special.items
-  });
+  const special = raw.monsters.special_monsters;
+  res.json({ description: special.description, total: special.items.length, monsters: special.items });
+});
+
+app.get('/api/monsters/:id', (req, res) => {
+  const m = C.monsters.find((x) => x.id === req.params.id)
+    || C.monsters.find((x) => slug(x.name?.en) === slug(req.params.id));
+  if (!m) return notFound(res, 'Monstro não encontrado', { id: req.params.id });
+  res.json({ ...m, image_url: imageUrl(m.image_id) });
 });
 
 // =============================================
-// ABILITIES - Habilidades
+// ABILITIES
 // =============================================
-
-/**
- * @api {get} /api/abilities Listar habilidades
- * @apiName GetAbilities
- * @apiGroup Abilities
- */
 app.get('/api/abilities', (req, res) => {
-  res.json({
-    metadata: data.abilities.metadata,
-    categories: {
-      command: { 
-        total: data.abilities.command_abilities.abilities.length,
-        endpoint: '/api/abilities/command'
-      },
-      support: { 
-        total: data.abilities.support_abilities.abilities.length,
-        endpoint: '/api/abilities/support'
-      },
-      innate: { 
-        total: data.abilities.job_innate_abilities.abilities.length,
-        endpoint: '/api/abilities/innate'
-      }
-    }
+  const categories = {};
+  Object.entries(db.abilityGroups).forEach(([id, key]) => {
+    categories[id] = { total: raw.abilities[key].abilities.length, endpoint: `/api/abilities/${id}` };
   });
+  res.json({ metadata: raw.abilities.metadata, total: C.abilities.length, categories, search: '/api/abilities/all' });
 });
 
-/**
- * @api {get} /api/abilities/command Habilidades de comando
- * @apiName GetCommandAbilities
- * @apiGroup Abilities
- */
-app.get('/api/abilities/command', (req, res) => {
-  res.json(data.abilities.command_abilities);
+app.get('/api/abilities/all', (req, res) => {
+  let list = C.abilities;
+  if (req.query.category) list = list.filter((a) => a.category === req.query.category);
+  if (req.query.job) {
+    const job = findJob(req.query.job);
+    list = job ? list.filter((a) => jobAbilities(job).includes(a)) : [];
+  }
+  list = textFilter(list, req.query.q, ['name', 'name_en', 'description', 'description_en']);
+  list = rangeFilter(list, req, 'abp_cost');
+  res.json(listResponse(req, list));
 });
 
-/**
- * @api {get} /api/abilities/support Habilidades de suporte
- * @apiName GetSupportAbilities
- * @apiGroup Abilities
- */
-app.get('/api/abilities/support', (req, res) => {
-  res.json(data.abilities.support_abilities);
+app.get('/api/abilities/command', (req, res) => res.json(raw.abilities.command_abilities));
+app.get('/api/abilities/support', (req, res) => res.json(raw.abilities.support_abilities));
+app.get('/api/abilities/innate', (req, res) => res.json(raw.abilities.job_innate_abilities));
+
+app.get('/api/abilities/job/:job', (req, res) => {
+  const job = findJob(req.params.job);
+  if (!job) return notFound(res, 'Job não encontrado', { job: req.params.job });
+  const list = jobAbilities(job);
+  res.json({ job: { id: job.id, name: job.name, name_en: job.name_en }, total: list.length, abilities: list });
 });
 
-/**
- * @api {get} /api/abilities/innate Habilidades inatas
- * @apiName GetInnateAbilities
- * @apiGroup Abilities
- */
-app.get('/api/abilities/innate', (req, res) => {
-  res.json(data.abilities.job_innate_abilities);
+app.get('/api/abilities/:id', (req, res) => {
+  const a = C.abilities.find((x) => x.id === req.params.id)
+    || C.abilities.find((x) => slug(x.name_en) === slug(req.params.id) || slug(x.name) === slug(req.params.id));
+  if (!a) return notFound(res, 'Habilidade não encontrada', { id: req.params.id });
+  res.json(a);
 });
 
 // =============================================
-// IMAGES - Servir Imagens
+// IMAGES
 // =============================================
+app.use('/api/images', express.static(IMAGES_DIR));
 
-/**
- * @api {get} /api/images Servir imagens
- * @apiName GetImages
- * @apiGroup Images
- */
-app.use('/api/images', express.static(path.join(__dirname, 'images')));
-
-/**
- * @api {get} /api/images/list Listar imagens disponíveis
- * @apiName ListImages
- * @apiGroup Images
- */
 app.get('/api/images/list', (req, res) => {
-  const imagesDir = path.join(__dirname, 'images');
-  
-  if (!fs.existsSync(imagesDir)) {
-    return res.json({ 
-      message: 'Pasta de imagens não encontrada',
-      instructions: 'Adicione sprites PNG na pasta /images/'
-    });
-  }
-  
   const result = {};
-  
   const listDir = (dir, obj) => {
-    const items = fs.readdirSync(dir, { withFileTypes: true });
-    items.forEach(item => {
-      if (item.isDirectory()) {
-        obj[item.name] = {};
-        listDir(path.join(dir, item.name), obj[item.name]);
-      } else if (item.name.endsWith('.png') || item.name.endsWith('.gif')) {
-        const key = item.name.replace(/\.[^.]+$/, '');
-        obj[key] = `/api/images/${path.relative(imagesDir, path.join(dir, item.name))}`;
+    fs.readdirSync(dir, { withFileTypes: true }).forEach((entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        obj[entry.name] = {};
+        listDir(full, obj[entry.name]);
+      } else if (/\.(png|gif)$/i.test(entry.name) && isRealImage(full)) {
+        obj[entry.name.replace(/\.[^.]+$/, '')] = `/api/images/${path.relative(IMAGES_DIR, full).split(path.sep).join('/')}`;
       }
     });
   };
-  
-  listDir(imagesDir, result);
-  
-  res.json({
-    base_url: '/api/images/',
-    images: result
-  });
+  listDir(IMAGES_DIR, result);
+  res.json({ base_url: '/api/images/', images: result });
 });
 
-/**
- * @api {get} /api/images/id/:image_id Resolver image_id para arquivo
- * @apiName ResolveImage
- * @apiGroup Images
- * @apiParam {String} image_id ID da imagem (ex: img_char_003, img_job_008)
- * @apiDescription Resolve o image_id referenciado nos JSONs para o arquivo de sprite correspondente.
- */
+/** Resolve um image_id: mapa explícito, depois arquivos na raiz e em images/monsters. */
+function resolveImage(id) {
+  if (!/^[\w-]+$/.test(id)) return null;
+  const candidates = [];
+  if (raw.imageMap[id]) candidates.push(path.join(IMAGES_DIR, raw.imageMap[id]));
+  ['', 'monsters'].forEach((sub) => {
+    const dir = path.join(IMAGES_DIR, sub);
+    ['png', 'gif'].forEach((ext) => candidates.push(path.join(dir, `${id}.${ext}`)));
+    try {
+      fs.readdirSync(dir).filter((f) => f.startsWith(`${id}_`)).forEach((f) => candidates.push(path.join(dir, f)));
+    } catch { /* pasta ausente */ }
+  });
+  return candidates.find((file) => fs.existsSync(file) && fs.statSync(file).isFile() && isRealImage(file)) || null;
+}
+
 app.get('/api/images/id/:imageId', (req, res) => {
-  const { imageId } = req.params;
-  const imagesDir = path.join(__dirname, 'images');
-
-  const resolveImage = (id) => {
-    if (data.imageMap[id]) {
-      return path.join(imagesDir, data.imageMap[id]);
-    }
-
-    const candidates = [
-      path.join(imagesDir, `${id}.png`),
-      path.join(imagesDir, `${id}.gif`),
-      path.join(imagesDir, `${id}_*.png`),
-      path.join(imagesDir, `${id}_*.gif`)
-    ];
-
-    for (const pattern of candidates) {
-      if (fs.existsSync(pattern) && fs.statSync(pattern).isFile()) {
-        return pattern;
-      }
-      if (pattern.includes('*')) {
-        const matches = fs.readdirSync(path.dirname(pattern)).filter(f => f.startsWith(id));
-        if (matches.length > 0) {
-          return path.join(path.dirname(pattern), matches[0]);
-        }
-      }
-    }
-
-    return null;
-  };
-
-  const filePath = resolveImage(imageId);
-
-  if (!filePath || !fs.existsSync(filePath)) {
-    return res.status(404).json({
-      error: 'Imagem não encontrada',
-      image_id: imageId,
-      hint: 'Use GET /api/images/list para listar as imagens disponíveis, ou GET /api/images/id/ para ver o mapa de image_id'
+  const filePath = resolveImage(req.params.imageId);
+  if (!filePath) {
+    return notFound(res, 'Imagem não encontrada', {
+      image_id: req.params.imageId,
+      hint: 'Use GET /api/images/list para listar as imagens disponíveis, ou GET /api/images/map para ver o mapa de image_id'
     });
   }
-
   res.sendFile(filePath);
 });
 
-/**
- * @api {get} /api/images/map Mapa de image_id -> arquivo
- * @apiName ImageMap
- * @apiGroup Images
- * @apiDescription Retorna o mapa completo de image_id para caminhos de arquivo.
- */
 app.get('/api/images/map', (req, res) => {
-  const imagesDir = path.join(__dirname, 'images');
+  const num = (id) => parseInt(id.replace(/\D/g, ''), 10) || 0;
+  const sorted = Object.keys(raw.imageMap).sort((a, b) => num(a) - num(b));
   const map = {};
-  const sorted = Object.keys(data.imageMap).sort((a, b) => {
-    const num = (id) => parseInt(id.replace(/\D/g, '')) || 0;
-    return num(a) - num(b);
-  });
-  sorted.forEach(id => {
-    map[id] = data.imageMap[id]
-      ? `/api/images/${data.imageMap[id]}`
-      : null;
-  });
+  sorted.forEach((id) => { map[id] = raw.imageMap[id] ? `/api/images/${raw.imageMap[id]}` : null; });
   res.json({
     base_url: '/api/images/',
-    total_mapped: sorted.filter(id => data.imageMap[id]).length,
-    total_missing: sorted.filter(id => !data.imageMap[id]).length,
+    total_mapped: sorted.filter((id) => raw.imageMap[id]).length,
+    total_missing: sorted.filter((id) => !raw.imageMap[id]).length,
     map
   });
 });
 
 // =============================================
-// SEARCH - Busca Global
+// SEARCH
 // =============================================
+const SEARCH_GROUPS = {
+  jobs: () => [C.jobs, ['name', 'name_en', 'name_jp']],
+  characters: () => [C.characters, ['name', 'name_jp', 'nickname']],
+  npcs: () => [C.npcs, ['name', 'name_en']],
+  monsters: () => [C.monsters.filter((m) => m.kind !== 'boss'), ['name']],
+  bosses: () => [C.monsters.filter((m) => m.kind === 'boss'), ['name']],
+  spells: () => [C.spells, ['name']],
+  weapons: () => [C.equipment.filter((e) => e.category !== 'armor'), ['name']],
+  armor: () => [C.equipment.filter((e) => e.category === 'armor'), ['name']],
+  items: () => [C.items, ['name']],
+  abilities: () => [C.abilities, ['name', 'name_en']]
+};
+const TYPE_TO_GROUPS = {
+  jobs: ['jobs'], characters: ['characters', 'npcs'], npcs: ['npcs'], monsters: ['monsters', 'bosses'],
+  bosses: ['bosses'], magic: ['spells'], spells: ['spells'], equipment: ['weapons', 'armor'],
+  weapons: ['weapons'], armor: ['armor'], items: ['items'], abilities: ['abilities']
+};
 
-/**
- * @api {get} /api/search Busca global
- * @apiName Search
- * @apiGroup Search
- * @apiParam {String} q Termo de busca
- * @apiParam {String} [type] Tipo para filtrar (jobs, characters, monsters, magic, equipment)
- */
 app.get('/api/search', (req, res) => {
   const { q, type } = req.query;
-  
-  if (!q) {
-    return res.status(400).json({ 
-      error: 'Parâmetro "q" é obrigatório',
-      example: '/api/search?q=knight'
-    });
+  if (!q || !String(q).trim()) {
+    return res.status(400).json({ error: 'Parâmetro "q" é obrigatório', example: '/api/search?q=bahamut' });
   }
-  
-  const query = q.toLowerCase();
+  const groups = type ? TYPE_TO_GROUPS[type] : Object.keys(SEARCH_GROUPS);
+  if (!groups) return res.status(400).json({ error: 'Tipo inválido', available_types: Object.keys(TYPE_TO_GROUPS) });
+  const limit = toNumber(req.query.limit);
+  const query = norm(q);
   const results = {};
   let total = 0;
-  
-  // Buscar em jobs
-  if (!type || type === 'jobs') {
-    results.jobs = data.jobs.jobs.filter(j => 
-      nameIncludes(j.name, query) ||
-      nameIncludes(j.name_jp, query)
-    );
-    total += results.jobs.length;
-  }
-  
-  // Buscar em personagens
-  if (!type || type === 'characters') {
-    results.characters = data.characters.characters.filter(c => 
-      nameIncludes(c.name, query) ||
-      nameIncludes(c.name_jp, query)
-    );
-    total += results.characters.length;
-  }
-  
-  // Buscar em monstros
-  if (!type || type === 'monsters') {
-    results.monsters = [];
-    ['world_one_enemies', 'world_two_enemies', 'world_three_enemies'].forEach(worldKey => {
-      const world = data.monsters[worldKey];
-      if (!world) return;
-      const monsters = collectWorldMonsters(world);
-      monsters.forEach(m => {
-        if (nameIncludes(m.name, query)) {
-          results.monsters.push({ ...m, world: worldKey.replace('_enemies', ''), location: (m.location && m.location.en) ? m.location.en : null });
-        }
-      });
-    });
-    if (data.monsters.special_monsters && Array.isArray(data.monsters.special_monsters.items)) {
-      data.monsters.special_monsters.items.forEach(m => {
-        if (nameIncludes(m.name, query)) {
-          results.monsters.push({ ...m, world: 'special', location: (m.location && m.location.en) ? m.location.en : null });
-        }
-      });
-    }
-    total += results.monsters.length;
-  }
-  
-  // Buscar em bosses
-  if (!type || type === 'bosses' || type === 'monsters') {
-    results.bosses = [];
-    Object.keys(data.monsters.bosses).forEach(bossKey => {
-      if (Array.isArray(data.monsters.bosses[bossKey])) {
-        data.monsters.bosses[bossKey].forEach(b => {
-          if (nameIncludes(b.name, query)) {
-            results.bosses.push({ ...b, group: bossKey });
-          }
-        });
-      }
-    });
-    total += results.bosses.length;
-  }
-  
-  // Buscar em magias
-  if (!type || type === 'magic') {
-    results.spells = [];
-    const magicTypes = ['white_magic', 'black_magic', 'time_magic', 'summon_magic', 'blue_magic'];
-    magicTypes.forEach(magicType => {
-      const found = data.magic[magicType].spells.filter(s => 
-        nameIncludes(s.name, query)
-      );
-      results.spells.push(...found.map(s => ({ ...s, category: magicType.replace('_magic', '') })));
-    });
-    total += results.spells.length;
-  }
-  
-  // Buscar em equipamentos
-  if (!type || type === 'equipment') {
-    results.weapons = [];
-    Object.values(data.equipment.weapons).forEach(weaponType => {
-      if (weaponType.items) {
-        const found = weaponType.items.filter(w => 
-          nameIncludes(w.name, query)
-        );
-        results.weapons.push(...found);
-      }
-    });
-    total += results.weapons.length;
-  }
-  
-  // Buscar em habilidades
-  if (!type || type === 'abilities') {
-    results.abilities = data.abilities.command_abilities.abilities.filter(a =>
-      nameIncludes(a.name, query)
-    );
-    total += results.abilities.length;
-  }
-  
-  res.json({
-    query: q,
-    type_filter: type || 'all',
-    total_results: total,
-    results
+  groups.forEach((g) => {
+    const [list, fields] = SEARCH_GROUPS[g]();
+    const found = list.filter((r) => fields.some((f) => matches(r[f], query)));
+    total += found.length;
+    results[g] = limit === undefined ? found : found.slice(0, limit);
   });
+  res.json({ query: q, type_filter: type || 'all', total_results: total, results });
 });
 
 // =============================================
-// ERRO 404
+// 404 / ERROS
 // =============================================
 app.use((req, res) => {
   res.status(404).json({
     error: 'Endpoint não encontrado',
     path: req.path,
     method: req.method,
-    documentation: 'Acesse / para ver todos os endpoints disponíveis'
+    documentation: 'Acesse /api para ver todos os endpoints disponíveis'
   });
 });
 
-// =============================================
-// TRATAMENTO DE ERROS
-// =============================================
+// eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   console.error('Erro:', err);
-  res.status(500).json({
-    error: 'Erro interno do servidor',
-    message: err.message
-  });
+  res.status(500).json({ error: 'Erro interno do servidor', message: err.message });
 });
 
-// =============================================
-// INICIAR SERVIDOR
-// =============================================
-app.listen(PORT, () => {
-  console.log('');
-  console.log('╔══════════════════════════════════════════════════╗');
-  console.log('║                                                  ║');
-  console.log('║     🎮 Final Fantasy V API v1.0.0               ║');
-  console.log('║                                                  ║');
-  console.log('╠══════════════════════════════════════════════════╣');
-  console.log('║                                                  ║');
-  console.log(`║  🚀 Servidor: http://localhost:${PORT}              ║`);
-  console.log('║  📚 Docs:      http://localhost:' + PORT + '/              ║');
-  console.log('║                                                  ║');
-  console.log('╠══════════════════════════════════════════════════╣');
-  console.log('║                                                  ║');
-  console.log('║  📊 Dados carregados:                           ║');
-  console.log(`║     • ${data.jobs.jobs.length} Jobs                            ║`);
-  console.log(`║     • ${data.characters.characters.length} Personagens                    ║`);
-  console.log(`║     • ${data.magic.white_magic.spells.length + data.magic.black_magic.spells.length + data.magic.time_magic.spells.length + data.magic.summon_magic.spells.length + data.magic.blue_magic.spells.length} Magias                          ║`);
-  console.log('║     • 302 Monstros                              ║');
-  console.log('║                                                  ║');
-  console.log('╚══════════════════════════════════════════════════╝');
-  console.log('');
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`\n  Final Fantasy V API v${pkg.version}`);
+    console.log(`  Início:    http://localhost:${PORT}/`);
+    console.log(`  API:       http://localhost:${PORT}/api`);
+    console.log(`  Wiki:      http://localhost:${PORT}/wiki/`);
+    console.log(`  Roguelike: http://localhost:${PORT}/roguelike/\n`);
+  });
+}
+
+module.exports = app;

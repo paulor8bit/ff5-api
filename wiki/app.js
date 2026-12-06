@@ -66,7 +66,8 @@ function renderNav(active) {
     <nav class="wiki-nav-links">
       ${links.map(([href, ic, label]) =>
         `<a href="${href}" class="${href === active ? 'active' : ''}">${ic} ${label}</a>`).join('')}
-      <a href="/" target="_blank" title="Documentação da API">📡 API</a>
+      <a href="/roguelike/" title="Roguelike Caminho dos Cristais">🎮 Roguelike</a>
+      <a href="/" title="Página inicial: API, Wiki e Roguelike">🏠 Início</a>
     </nav>`;
   $('#wiki-nav').innerHTML = html;
 }

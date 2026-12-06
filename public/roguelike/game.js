@@ -8,7 +8,7 @@ function attachParty(state){
   state.members.forEach((member,i)=>Object.assign(member,window.GameConfig.characters.find(c=>c.id===member.id)||window.GameConfig.characters[i]));
   state.runId ||= Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
   memberFields.forEach(key=>{delete state[key];Object.defineProperty(state,key,{configurable:true,get(){return this.members[this.active][key];},set(value){this.members[this.active][key]=value;}});});
-  E.ensureMap(state);ensureInventory(state);ensureSpells(state);return state;
+  E.ensureMap(state);ensureInventory(state);ensureSpells(state);ensureStats(state);return state;
 }
 function recruit(characterId){
   const character=window.GameConfig.characters.find(c=>(!characterId||c.id===characterId)&&!run.members.some(m=>m.id===c.id));
@@ -30,14 +30,9 @@ function enter(nodeId){
   clearBattleEffects();const kind=node.type;mapScroll=null;menuOpen=false;mapPreview=false;resetCommand();
   run.floor++;run.encounter=kind;
   if(['shop','event','treasure','recruit'].includes(kind)){startEncounter(kind);return;}
-  if(kind==='rest'){run.members.forEach(m=>{m.hp=Math.min(m.maxHp,m.hp+Math.round(m.maxHp*.45));m.mp=m.maxMp;});log('Acampamento: grupo recuperado, incluindo aliados nocauteados.');run.phase='camp';save();render();return;}
-  const all=kind==='boss'?Object.values(data.monsters.bosses).filter(Array.isArray).flat():data.monsters.world_one_enemies;
-  const illustrated=all.filter(m=>validSpriteIds.has(m.id));
-  const pool=illustrated.length?illustrated:all;
-  const chosen=pool[Math.floor(Math.random()*Math.min(pool.length,kind==='boss'?pool.length:30))];
-  const count=kind==='normal'&&run.floor>3?2:1;
-  run.enemies=Array.from({length:count},()=>{const hp=Math.round((55+run.floor*20)*(kind==='boss'?2.1:kind==='elite'?1.5:1));return {...chosen,hp,maxHp:hp,atb:0,damage:12+run.floor*3,stolen:false};});
-  run.enemies.forEach(m=>{m.hp=Math.round(m.hp*(1+(run.members.length-1)*.6));m.maxHp=m.hp;});run.members.forEach(m=>{m.atb=0;m.haste=false;m.guard=false;m.protect=false;});run.active=Math.max(0,run.members.findIndex(m=>m.hp>0));target=0;run.phase='battle';lastTime=performance.now();log(`${nameOf(chosen.name)} bloqueia o caminho.`);save();render();
+  if(kind==='rest'){run.members.forEach(m=>{m.hp=Math.min(m.maxHp,m.hp+Math.round(m.maxHp*restFraction()));m.mp=m.maxMp;});log('Acampamento: grupo recuperado, incluindo aliados nocauteados.');run.phase='camp';save();render();return;}
+  run.enemies=buildFormation(kind);const chosen=run.enemies[0];recordEncounterSeen();
+  run.members.forEach(m=>{m.atb=0;m.haste=false;m.guard=false;m.protect=false;});run.active=Math.max(0,run.members.findIndex(m=>m.hp>0));target=0;run.phase='battle';lastTime=performance.now();log(run.enemies.length>1?`${run.enemies.map(e=>nameOf(e.name)).join(', ')} bloqueiam o caminho.`:`${nameOf(chosen.name)} bloqueia o caminho.`);save();render();
 }
 function act(action,selected){
   if(run.phase!=='battle'||shellMode!=='game'||run.atb<100||run.hp<=0)return;
@@ -56,7 +51,7 @@ function act(action,selected){
   const power=totals.attack;
   if(itemId){if(!applyItem(itemId,selected?.index??(side==='ally'?run.active:run.enemies.findIndex(e=>e.hp>0)),true))return;run.guard=false;}
   else if(action==='guard'){run.guard=true;log(`${run.members[run.active].name} defende até sua próxima ação.`);}
-  else if(action==='attack'){run.guard=false;const d=E.damage(power,3);m.hp-=d;log(`Ataque: ${d} de dano em ${nameOf(m.name)}.`);}
+  else if(action==='attack'){run.guard=false;const d=modifyDamage('attack',m,E.damage(power,3),totals);m.hp-=d;log(`Ataque: ${d} de dano em ${nameOf(m.name)}.`);}
   else {
     const c=commandFor(action);if(!c||run.mp<c.cost||run.gil<(c.gil||0))return;
     run.mp-=c.cost;run.gil-=c.gil||0;run.guard=false;
@@ -66,12 +61,12 @@ function act(action,selected){
     else if(c.kind==='slow'){m.slow=true;log(`${c.command}: ${nameOf(m.name)} teve seu ATB reduzido.`);}
     else if(c.kind==='haste'){recipient.haste=true;log(`Acelerar: ${recipient.name} ganhou velocidade até o fim da batalha.`);}
     else if(c.kind==='steal'){if(!m.stolen){m.stolen=true;run.potions++;log('Roubou uma poção!');}else log('Este inimigo não tem mais itens.');}
-    else {const victims=c.kind==='all'?run.enemies.filter(e=>e.hp>0):[m];victims.forEach(v=>{const d=E.damage(c.kind==='magic'||c.school?run.attack+totals.gear.attack+totals.relic.attack+totals.magic*4:power,3,c.power);v.hp-=d;log(`${c.command}: ${d} de dano em ${nameOf(v.name)}.`);});}
+    else {const victims=c.kind==='all'?run.enemies.filter(e=>e.hp>0):[m];victims.forEach(v=>{const d=modifyDamage(action,v,E.damage(c.kind==='magic'||c.school?run.attack+totals.gear.attack+totals.relic.attack+totals.magic*4:power,3,c.power),totals);v.hp-=d;log(`${c.command}: ${d} de dano em ${nameOf(v.name)}.`);});}
   }
-  showPlayerEffect(action,effectTarget,before);
+  showPlayerEffect(action,effectTarget,before);tagLastEffect();checkEnrage();
   run.atb=0;
   resetCommand();
-  if(run.enemies.every(m=>m.hp<=0)){awardJobPoints();if(run.encounter==='elite')run.gil+=40;const active=run.active;run.members.forEach((member,i)=>{run.active=i;E.victory(run);});run.gil-=(run.members.length-1)*(25+run.floor*5);run.active=active;grantVictoryLoot();run.rewards=run.floor%3===0?E.jobChoices(run):lootChoices();if(!run.rewards.length)run.rewards=lootChoices();if(run.floor===12)run.phase='reward';}
+  if(run.enemies.every(m=>m.hp<=0)){awardJobPoints();recordVictory();if(run.encounter==='elite')run.gil+=40;const active=run.active;run.members.forEach((member,i)=>{run.active=i;E.victory(run);});run.gil-=(run.members.length-1)*(25+run.floor*5);run.active=active;grantVictoryLoot();run.rewards=run.floor%3===0?E.jobChoices(run):lootChoices();if(!run.rewards.length)run.rewards=lootChoices();if(run.floor===12)run.phase='reward';}
   target=Math.max(0,run.enemies.findIndex(m=>m.hp>0));
   if(run.phase==='battle'){const next=Array.from({length:run.members.length},(_,offset)=>(run.active+offset+1)%run.members.length).find(index=>run.members[index].hp>0&&run.members[index].atb>=100);if(next!==undefined)run.active=next;}
   save();render();
@@ -90,14 +85,14 @@ function tick(now){const seconds=Math.max(0,Math.min(.2,(now-lastTime)/1000)),dt
   if(run?.phase==='battle'&&shellMode==='game'&&!groupOpen&&!mapPreview&&!document.hidden&&!run.members.some(m=>m.hp>0&&m.atb>=100)){
     let changed=false;run.members.filter(m=>m.hp>0).forEach(m=>{m.atb=Math.min(100,m.atb+dt*playerStats(m).atbRate);});
     const ready=run.members.findIndex(m=>m.hp>0&&m.atb>=100);
-    if(ready>=0){run.active=ready;changed=true;}else for(const enemy of run.enemies.filter(m=>m.hp>0)){enemy.atb+=dt*22*(enemy.slow?.5:1);if(enemy.atb>=100){enemy.atb=0;const alive=run.members.filter(m=>m.hp>0),victim=alive[Math.floor(Math.random()*alive.length)];const d=Math.random()*100<playerStats(victim).evasion?0:E.damage(enemy.damage,playerStats(victim).defense,victim.guard?.4:1);victim.hp=Math.max(0,victim.hp-d);queueBattleEffect({source:{side:'enemy',index:run.enemies.indexOf(enemy)},name:nameOf(enemy.name),command:'Ataque',kind:'attack',targets:[{side:'ally',index:run.members.indexOf(victim),hp:-d,mp:0,label:d?String(d):'ERROU'}]});log(`${nameOf(enemy.name)} ataca ${victim.name}: ${d} de dano.`);changed=true;if(run.members.every(m=>m.hp===0)){run.phase='lost';break;}}}
+    if(ready>=0){run.active=ready;changed=true;}else for(const enemy of run.enemies.filter(m=>m.hp>0)){enemy.atb+=dt*enemySpeed(enemy);if(enemy.atb>=100){enemy.atb=0;changed=true;if(!enemyAct(enemy)){run.phase='lost';break;}}}
     if(changed){save();render();}else updateATB();
   }requestAnimationFrame(tick);
 }
 function newRun(useSetup=false){
   if(useSetup&&!startingPartyValid())return;
-  clearBattleEffects();run=attachParty(E.createRun());syncProfile(run);
-  if(useSetup){run.members=[];for(const id of startParty){const base=E.createRun(),member=Object.fromEntries(memberFields.map(key=>[key,base[key]]));Object.assign(member,GameConfig.characters.find(c=>c.id===id),{job:startJobs[id]||'job_001'});run.members.push(member);}run.active=0;ensureInventory(run);ensureSpells(run);}
+  clearBattleEffects();run=attachParty(E.createRun());syncProfile(run);ensureMeta();
+  if(useSetup){run.members=[];for(const id of startParty){const base=E.createRun(),member=Object.fromEntries(memberFields.map(key=>[key,base[key]]));Object.assign(member,GameConfig.characters.find(c=>c.id===id),{job:startJobs[id]||'job_001'});run.members.push(member);}run.active=0;ensureInventory(run);ensureSpells(run);run.crystalLevel=Math.min(setupCrystalLevel,profile.crystalLevel||0);}
   run.log=[`A jornada começa com ${run.members.map(m=>m.name+' / '+jobOf(m.job).name).join(', ')}.`];shellMode='game';groupOpen=false;target=0;menuOpen=false;mapPreview=false;mapScroll=null;resetCommand();save();render();
 }
 document.querySelector('#restart').onclick=openPause;
